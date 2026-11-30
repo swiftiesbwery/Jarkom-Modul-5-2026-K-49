@@ -560,3 +560,481 @@ Sebelum sabotase 3 dari 3 (sekitar 20 ms), setelah sabotase 100% loss, setelah p
 ├── answers/              jawaban tertulis soal 9 dan 10
 └── command-log.md        catatan semua perintah yang dikirim ke lab
 ```
+
+# Laporan Resmi Jarkom: Soal 11-20
+
+Firewall (iptables), DNAT, isolasi host, dan backup/restore konfigurasi pada topologi jaringan Magi / NERV.
+
+## Daftar Isi
+
+- [Node dan IP yang Dipakai](#node-dan-ip-yang-dipakai)
+- [Soal 11: Blok Ping ke Casper](#soal-11-blok-ping-ke-casper)
+- [Soal 12: Perbaikan Firewall Rusak](#soal-12-perbaikan-firewall-rusak)
+- [Soal 13: Whitelist Port di Balthasar](#soal-13-whitelist-port-di-balthasar)
+- [Soal 14: Akses Pen-Pen Berdasarkan Waktu](#soal-14-akses-pen-pen-berdasarkan-waktu)
+- [Soal 15: Rate Limit Ping di Tokyo3-Core](#soal-15-rate-limit-ping-di-tokyo3-core)
+- [Soal 16: Deteksi Port Scan](#soal-16-deteksi-port-scan)
+- [Soal 17: DNAT di Fuyutsuki](#soal-17-dnat-di-fuyutsuki)
+- [Soal 18: Firewall FORWARD di Shigeru](#soal-18-firewall-forward-di-shigeru)
+- [Soal 19: Isolasi Armisael](#soal-19-isolasi-armisael)
+- [Soal 20: Backup dan Restore](#soal-20-backup-dan-restore)
+- [Kesimpulan](#kesimpulan)
+
+---
+
+## Node dan IP yang Dipakai
+
+| Node | IP | Subnet / Switch |
+|---|---|---|
+| Magi-Casper | 10.88.4.58 | Terminal (10.88.4.56/29) |
+| Magi-Balthasar | 10.88.4.59 | Terminal |
+| Magi-Melchior | 10.88.4.60 | Terminal |
+| Unit-01 / Unit-02 / Unit-00 | 10.88.4.66 / .67 / .68 | Cage (10.88.4.64/29) |
+| Lilith | 10.88.4.74 | Dogma (10.88.4.72/29) |
+| Zeruel / Armisael | 10.88.4.82 / 10.88.4.83 | Monolith (10.88.4.80/29) |
+| Dummy-Plug | 10.88.4.51 | Lab (10.88.4.48/29) |
+| Spy | 10.88.4.102 | Intel (10.88.4.100/30) |
+| Tokyo3-Core | 10.88.4.106 | Cmd (10.88.4.104/30) |
+| Pen-Pen | 10.88.3.194 | Medic (10.88.3.192/27) |
+| Router: Fuyutsuki, Shigeru | 10.88.4.57 / 10.88.4.81 | Gateway subnet masing-masing |
+
+Pola pengerjaan tiap soal: **kondisi awal → buat script → jalankan → buktikan dengan tes**. Semua script ditulis idempotent (`-C ... || -A ...`) supaya aman dijalankan berulang kali.
+
+---
+
+## Soal 11: Blok Ping ke Casper
+
+**Tujuan:** Casper tidak bisa di-ping dari node lain, tetapi Casper tetap bisa ping keluar dan TCP 5000 tetap terbuka.
+
+
+**Langkah:**
+
+1. Cek kondisi awal Casper (`iptables -S`: semua policy ACCEPT, tanpa rule).
+2. Buktikan dulu Balthasar bisa ping Casper (pembanding "sebelum").
+3. Buat dan jalankan script di Casper:
+
+```bash
+cat > /root/casper.sh << 'EOF'
+#!/bin/bash
+iptables -C INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null || \
+iptables -A INPUT -p icmp --icmp-type echo-request -j DROP
+EOF
+bash /root/casper.sh
+iptables -S
+```
+
+<img width="408" height="187" alt="image" src="https://github.com/user-attachments/assets/eb2f23b3-a5cb-4298-b841-9003ff18f7de" />
+
+
+4. Buktikan dari Balthasar dan Lilith: `ping -c 3 -W 2 10.88.4.58`<img width="432" height="179" alt="image" src="https://github.com/user-attachments/assets/3852330d-2688-45f1-be20-e47cd9c8f885" />
+
+5. Buktikan Casper masih bisa ping keluar: `ping -c 3 10.88.4.59` dan `ping -c 3 10.88.4.74`<img width="416" height="193" alt="image" src="https://github.com/user-attachments/assets/48c7b5ed-f2e8-45c1-bf7d-967208b1897f" />
+
+6. Buktikan TCP 5000 masih hidup: listener `nc -l -p 5000` di Casper, tes `nc -zv -w 3 10.88.4.58 5000` dari Unit-01.
+
+<img width="425" height="131" alt="image" src="https://github.com/user-attachments/assets/47872e5f-6a51-41d4-b323-b63f9bbed129" />
+
+**Hasil:** ping dari Balthasar dan Lilith 100% packet loss. Ping keluar dari Casper berhasil (0% loss) dan TCP 5000 `succeeded`.
+
+**Penjelasan:**
+
+- Yang di-DROP hanya `echo-request` (permintaan ping masuk). `echo-reply` tidak terkena, jadi balasan ping saat Casper ping keluar tetap masuk.
+- Rule harus dipasang di Casper sendiri, bukan di router, karena node satu switch berkomunikasi langsung lewat switch tanpa melewati router.
+- Rule belum menyentuh TCP, jadi port 5000 tetap bisa diakses.
+
+---
+
+## Soal 12: Perbaikan Firewall Rusak
+
+**Tujuan:** Memperbaiki firewall Casper yang rusak sehingga apt bisa jalan lagi, tanpa membuka ping dan tanpa menutup TCP 5000.
+
+**Kondisi rusak** (`iptables -S` setelah script rusak dijalankan):
+
+```
+-P INPUT DROP
+-A INPUT -i lo -j ACCEPT
+-A INPUT -p icmp -j DROP
+-A OUTPUT -p udp -m udp --dport 53 -j DROP
+```
+
+Akibatnya `ping 8.8.8.8` gagal (balasan ikut terblok karena policy INPUT DROP tanpa rule established) dan `apt-get update` gagal dengan `Temporary failure resolving 'deb.debian.org'` (DNS keluar di port 53 di-DROP).
+
+**Perbaikan:**
+
+```bash
+cat > /root/casper_fix.sh << 'EOF'
+#!/bin/bash
+iptables -F INPUT
+iptables -F OUTPUT
+iptables -A INPUT -i lo -j ACCEPT
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A INPUT -p tcp --dport 5000 -j ACCEPT
+iptables -A INPUT -p icmp --icmp-type echo-request -j DROP
+iptables -P INPUT DROP
+iptables -P OUTPUT ACCEPT
+EOF
+bash /root/casper_fix.sh
+iptables -S
+```
+
+**Hasil:**
+
+- `apt-get update` berhasil (`Hit:1 ... trixie InRelease`).
+- Unit-00: `nc -zv -w 3 10.88.4.58 5000` → `succeeded`, exit 0.
+- Balthasar: `ping -c2 -W2 10.88.4.58` → 100% loss (masih diblok sesuai soal 11).
+
+  <img width="424" height="169" alt="image" src="https://github.com/user-attachments/assets/125cf88b-db7e-4e20-bef6-75c01558b393" />
+
+
+<img width="413" height="64" alt="image" src="https://github.com/user-attachments/assets/ea09df97-841c-4b41-b396-93d5cca7c7a1" />
+
+
+**Penjelasan:** rule `ESTABLISHED,RELATED` mengizinkan balasan dari koneksi yang dimulai Casper sendiri (DNS, apt, ping keluar). Rule OUTPUT yang memblok UDP 53 dihapus lewat `iptables -F OUTPUT`. Policy INPUT tetap DROP sebagai prinsip *default deny*, dengan pengecualian eksplisit untuk loopback, koneksi established, dan TCP 5000.
+
+---
+
+## Soal 13: Whitelist Port di Balthasar
+
+**Tujuan:** Port TCP 5000 dan 5001 di Balthasar hanya bisa diakses dari IP yang di-whitelist. IP lain ditolak seketika.
+
+**Whitelist:** `10.88.4.58` (Casper), `10.88.4.66` (Unit-01), `10.88.4.67` (Unit-02), `10.88.4.68` (Unit-00), `10.88.3.130` (Sachiel).
+
+```bash
+cat > /root/balthasar.sh << 'EOF'
+#!/bin/bash
+OK="10.88.4.58,10.88.4.66,10.88.4.67,10.88.4.68,10.88.3.130"
+iptables -C INPUT -p tcp -m multiport --dports 5000,5001 -s $OK -j ACCEPT 2>/dev/null || \
+iptables -A INPUT -p tcp -m multiport --dports 5000,5001 -s $OK -j ACCEPT
+iptables -C INPUT -p tcp -m multiport --dports 5000,5001 -j REJECT --reject-with tcp-reset 2>/dev/null || \
+iptables -A INPUT -p tcp -m multiport --dports 5000,5001 -j REJECT --reject-with tcp-reset
+EOF
+bash /root/balthasar.sh
+iptables -S
+while true; do nc -l -p 5000; done &
+while true; do nc -l -p 5001; done &
+```
+
+**Hasil:**
+
+| Dari | Port 5000 / 5001 | Keterangan |
+|---|---|---|
+| Unit-01 | `succeeded`, exit 0 | Termasuk whitelist |
+| Lilith | `Connection refused`, exit 1, ±0,005 s | Ditolak seketika |
+| Melchior | `Connection refused`, exit 1, ±0,004 s | Satu switch dengan Balthasar, tetap ditolak |
+| Balthasar → 8.8.8.8 | 0% loss | Ping keluar tidak terganggu |
+
+<img width="367" height="82" alt="image" src="https://github.com/user-attachments/assets/1cbae589-8cc7-4572-be1c-c31d6575031c" />
+
+<img width="420" height="405" alt="image" src="https://github.com/user-attachments/assets/1748683f-b10b-4634-a8e7-d4eb920f0a4e" />
+
+
+
+**Penjelasan:** `REJECT --reject-with tcp-reset` membuat klien langsung mendapat RST (hitungan milidetik), berbeda dengan `DROP` yang membuat klien menunggu sampai timeout. Rule whitelist harus berada **sebelum** rule REJECT karena iptables dievaluasi berurutan. Melchior tetap ditolak karena rule berada di host Balthasar sendiri.
+
+---
+
+## Soal 14: Akses Pen-Pen Berdasarkan Waktu
+
+**Tujuan:** Pen-Pen hanya bisa diakses dari IP tertentu (pilot) pada jam dan hari yang ditentukan.
+
+Konfigurasi ada di variabel pada `/root/penpen.sh`:
+
+```
+PILOT_START, PILOT_STOP, PILOT_DAYS, STAF_START, STAF_STOP, PILOT_IPS
+PILOT_IPS="10.88.4.66,10.88.4.67,10.88.4.68,10.88.3.130"
+```
+
+**Skenario 1: waktu COCOK.** Jendela waktu digeser ke sekitar waktu sekarang (UTC) dan hari Senin-Jumat:
+
+```bash
+date -u
+S=$(date -u -d '1 hour ago' +%H:%M); E=$(date -u -d '1 hour' +%H:%M)
+sed -i "s/^PILOT_START=.*/PILOT_START=\"$S\"/; s/^PILOT_STOP=.*/PILOT_STOP=\"$E\"/; s/^STAF_START=.*/STAF_START=\"$S\"/; s/^STAF_STOP=.*/STAF_STOP=\"$E\"/" /root/penpen.sh
+sed -i 's/^PILOT_DAYS=.*/PILOT_DAYS="Mon,Tue,Wed,Thu,Fri"/' /root/penpen.sh
+head -8 /root/penpen.sh
+bash /root/penpen.sh
+```
+
+<img width="424" height="180" alt="image" src="https://github.com/user-attachments/assets/8944de98-ccdc-4370-b96f-292cd9b3aee3" />
+
+
+Hasil `ping -c3 -W2 10.88.3.194`: Unit-01 **berhasil**, Lilith **berhasil**, Spy **gagal** (100% loss).
+
+<img width="418" height="311" alt="image" src="https://github.com/user-attachments/assets/32810167-e587-4136-9524-c455db5f9938" />
+
+
+**Skenario 2: waktu TIDAK COCOK.** Jendela digeser ke 00:00-00:30 dan hari Sabtu-Minggu:
+
+```bash
+sed -i 's/^PILOT_START=.*/PILOT_START="00:00"/; s/^PILOT_STOP=.*/PILOT_STOP="00:30"/; s/^STAF_START=.*/STAF_START="00:00"/; s/^STAF_STOP=.*/STAF_STOP="00:30"/; s/^PILOT_DAYS=.*/PILOT_DAYS="Sat,Sun"/' /root/penpen.sh
+head -8 /root/penpen.sh
+bash /root/penpen.sh
+```
+
+Hasil: Unit-01, Lilith, dan Spy semuanya **gagal** (ping 100% loss, `nc` port 80 exit=1).
+
+<img width="413" height="329" alt="image" src="https://github.com/user-attachments/assets/838f5aa2-9b7b-4ffe-90d2-ee0d72ca8c35" />
+
+
+**Penjelasan:** perbedaan hasil antara dua skenario membuktikan rule berbasis waktu (modul `time` iptables) benar-benar bekerja. Spy tidak ada di daftar IP sehingga selalu ditolak.
+
+---
+
+## Soal 15: Rate Limit Ping di Tokyo3-Core
+
+**Tujuan:** Membatasi ICMP echo-request ke Tokyo3-Core maksimal 5 per detik dengan burst 5.
+
+```bash
+iptables -C INPUT -p icmp --icmp-type echo-request -m limit --limit 5/second --limit-burst 5 -j ACCEPT 2>/dev/null || \
+iptables -A INPUT -p icmp --icmp-type echo-request -m limit --limit 5/second --limit-burst 5 -j ACCEPT
+iptables -C INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null || \
+iptables -A INPUT -p icmp --icmp-type echo-request -j DROP
+```
+
+**Pengujian:** dari Lilith, `ping -c 50 -i 0.1 10.88.4.106`.
+
+**Hasil:**
+
+- 50 paket dikirim, 30 diterima, **40% packet loss**.
+
+<img width="421" height="214" alt="image" src="https://github.com/user-attachments/assets/adb00156-4697-49aa-9380-ab7d87f0edc4" />
+
+
+- Ping tunggal (satu paket sekali kirim) tetap berhasil.
+- Counter `iptables -L INPUT -v -n`: ACCEPT 34 paket (2856 byte), DROP 21 paket (1764 byte).
+
+<img width="423" height="77" alt="image" src="https://github.com/user-attachments/assets/bdea4c89-13c2-472f-b3fb-3bfa3c8babea" />
+
+
+**Penjelasan:** modul `limit` bekerja seperti token bucket. Lima paket pertama lolos lewat burst, lalu hanya 5 paket per detik yang diterima. Paket berlebih jatuh ke rule DROP. Dengan `-i 0.1` (10 paket/detik), kira-kira setengah paket ditolak.
+
+---
+
+## Soal 16: Deteksi Port Scan
+
+**Tujuan:** Percobaan koneksi dari Dummy-Plug (10.88.4.51) ke port 22, 23, dan 3306 di Tokyo3-Core dicatat (LOG) lalu langsung ditolak. Port lain (80, 8080) tidak boleh terpengaruh.
+
+```bash
+for p in 22 23 3306; do
+ iptables -C INPUT -s 10.88.4.51 -p tcp --dport $p -j LOG --log-prefix "SCANNERV: " 2>/dev/null || \
+ iptables -I INPUT 1 -s 10.88.4.51 -p tcp --dport $p -j LOG --log-prefix "SCANNERV: "
+ iptables -C INPUT -s 10.88.4.51 -p tcp --dport $p -j REJECT --reject-with tcp-reset 2>/dev/null || \
+ iptables -I INPUT 2 -s 10.88.4.51 -p tcp --dport $p -j REJECT --reject-with tcp-reset
+done
+iptables -L INPUT -v -n --line-numbers
+```
+
+<img width="424" height="286" alt="image" src="https://github.com/user-attachments/assets/18ca8859-b0c9-4f5a-82d1-507d633f1419" />
+
+
+**Pengujian dari Dummy-Plug:**
+
+```bash
+for p in 22 23 3306 80 8080; do nc -zv -w 2 10.88.4.106 $p; echo "port $p exit=$?"; done
+```
+
+<img width="418" height="128" alt="image" src="https://github.com/user-attachments/assets/f47f43bf-abf2-4172-a525-9a0a06b54db4" />
+
+
+**Hasil:**
+
+| Port | Hasil |
+|---|---|
+| 22, 23, 3306 | `Connection refused`, exit=1, cepat |
+| 80, 8080 | `succeeded`, exit=0 |
+
+Counter sebelum tes bernilai 0, sesudah tes rule LOG dan REJECT untuk tiap port masing-masing naik menjadi 2 paket (120 byte).
+
+<img width="428" height="182" alt="image" src="https://github.com/user-attachments/assets/61fa89a3-c5be-4162-9d43-2752c8dd2e9c" />
+
+
+**Penjelasan:** urutan rule penting. LOG harus berada **sebelum** REJECT, karena REJECT adalah target terminating dan paket tidak akan mencapai rule setelahnya. Karena memakai `-I` dengan posisi 1 dan 2, pasangan LOG-REJECT tetap berurutan dan berada di atas rule rate-limit soal 15. Port 80 dan 8080 perlu listener aktif di Tokyo3-Core (`while true; do nc -l -p 80; done &`), jika tidak hasilnya `refused` karena port kosong, bukan karena firewall.
+
+---
+
+## Soal 17: DNAT di Fuyutsuki
+
+**Tujuan:** Paket TCP dari Casper (10.88.4.58) yang ditujukan ke Zeruel (10.88.4.82) dibelokkan ke Pen-Pen (10.88.3.194).
+
+```bash
+iptables -t nat -A PREROUTING -s 10.88.4.58 -d 10.88.4.82 -p tcp -j DNAT --to-destination 10.88.3.194
+iptables -t nat -S PREROUTING
+```
+
+**Pengujian:**
+
+1. Pen-Pen dan Zeruel menjalankan `nc -l -p 9000`.
+2. Casper: `echo "halo dari Casper" | nc -w 3 10.88.4.82 9000; echo "exit=$?"`
+
+<img width="419" height="254" alt="image" src="https://github.com/user-attachments/assets/ca03b522-822a-4b93-bdb2-47a21979456f" />
+
+
+**Hasil:**
+
+- Casper: `exit=0`.
+- Pesan "halo dari Casper" muncul di **Pen-Pen**. Terminal **Zeruel** tetap kosong.
+- Counter DNAT di PREROUTING naik (6 pkts pada pengujian awal).
+- Conntrack: `src=10.88.4.58 dst=10.88.4.82` (arah pergi) dan `src=10.88.3.194 dst=10.88.4.58` (balasan).
+
+<img width="423" height="111" alt="image" src="https://github.com/user-attachments/assets/431a34a1-6e38-4d40-bcbf-6229dbae9078" />
+
+
+**Penjelasan:**
+
+- DNAT ditaruh di chain **PREROUTING** karena perubahan tujuan harus terjadi **sebelum keputusan routing**, agar router memilih rute ke Pen-Pen (`10.88.3.192/27 via 10.88.4.126 dev eth2`), bukan ke Zeruel. INPUT hanya untuk paket yang ditujukan ke router sendiri, sedangkan FORWARD dan POSTROUTING sudah setelah routing.
+- Conntrack mengingat translasi ini dan otomatis membalikkannya pada paket balasan, sehingga Casper mengira Zeruel yang menjawab.
+- Rule memakai `-s 10.88.4.58`, jadi hanya Casper yang dibelokkan. Node lain tetap sampai ke Zeruel asli.
+
+---
+
+## Soal 18: Firewall FORWARD di Shigeru
+
+**Tujuan:** Dari arah uplink (eth0), hanya ICMP echo-request dari subnet Terminal (10.88.4.56/29) yang boleh diteruskan, ditambah koneksi established. Selebihnya di-DROP.
+
+```bash
+cat > /root/shigeru.sh << 'EOF'
+#!/bin/bash
+UP_IF=$(ip -o -4 addr show | awk '/10\.88\.4\.158\//{print $2}')
+TERMINAL=10.88.4.56/29
+ipt() { iptables -C "$@" 2>/dev/null || iptables -A "$@"; }
+ipt FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ipt FORWARD -i $UP_IF -s $TERMINAL -p icmp --icmp-type echo-request -j ACCEPT
+ipt FORWARD -i $UP_IF -j DROP
+EOF
+bash /root/shigeru.sh
+iptables -S FORWARD
+```
+
+<img width="409" height="149" alt="image" src="https://github.com/user-attachments/assets/060a555d-1407-4530-acc0-ddf5bbc9d061" />
+
+
+Nama interface uplink (`eth0`) dicari otomatis dari IP 10.88.4.158, jadi script tidak bergantung pada nama interface yang di-hardcode.
+
+**Hasil** (`ping -c3 -W2 10.88.4.82`):
+
+- Casper (subnet Terminal): **berhasil**, 0% loss.
+
+<img width="421" height="123" alt="image" src="https://github.com/user-attachments/assets/12ecd583-2409-4673-b708-8d53fc07aabc" />
+
+
+- Lilith: **gagal**, 100% loss.
+
+<img width="422" height="62" alt="image" src="https://github.com/user-attachments/assets/01f602fb-13e9-40d8-bafd-cbe7618e0dee" />
+
+
+Counter FORWARD: rule ESTABLISHED 5 pkts, rule ICMP Terminal 1 pkt, DROP 3 pkts.
+
+---
+
+## Soal 19: Isolasi Armisael
+
+**Tujuan:** Armisael (10.88.4.83) tidak bisa mengakses apa pun (internet maupun tetangga), sedangkan Zeruel (satu subnet) tetap normal.
+
+**Di Shigeru** (ditambahkan ke `shigeru.sh`):
+
+```bash
+ARM=10.88.4.83
+iptables -C FORWARD -s $ARM -j DROP 2>/dev/null || iptables -I FORWARD 1 -s $ARM -j DROP
+iptables -C FORWARD -d $ARM -j DROP 2>/dev/null || iptables -I FORWARD 1 -d $ARM -j DROP
+iptables -C INPUT   -s $ARM -j DROP 2>/dev/null || iptables -I INPUT 1 -s $ARM -j DROP
+iptables -C OUTPUT  -d $ARM -j DROP 2>/dev/null || iptables -I OUTPUT 1 -d $ARM -j DROP
+```
+
+**Di Zeruel** (`zeruel.sh`), memblok tetangga satu switch yang tidak lewat router:
+
+```bash
+iptables -C INPUT  -s 10.88.4.83 -j DROP 2>/dev/null || iptables -I INPUT 1  -s 10.88.4.83 -j DROP
+iptables -C OUTPUT -d 10.88.4.83 -j DROP 2>/dev/null || iptables -I OUTPUT 1 -d 10.88.4.83 -j DROP
+```
+
+<img width="419" height="146" alt="image" src="https://github.com/user-attachments/assets/86000cf5-a15d-4729-887c-7154db47114e" />
+
+
+**Hasil:**
+
+- Armisael: ping 8.8.8.8, 10.88.4.82, 10.88.4.74 semua 100% loss. `nc` ke 8.8.8.8:53, 10.88.4.82:9000, dan 10.88.4.74:9000 semua timeout. Semua **gagal**.
+
+<img width="415" height="284" alt="image" src="https://github.com/user-attachments/assets/c85a0aaa-87b0-4de9-b96e-9a9a3f1426be" />
+
+
+- Zeruel: ping dan `nc` ke 8.8.8.8 dan Lilith (10.88.4.74) semua **berhasil**.
+
+<img width="422" height="200" alt="image" src="https://github.com/user-attachments/assets/044fb9a2-8074-45d5-b460-b8986c5ca1ab" />
+
+
+**Penjelasan:** Armisael dan Zeruel berada di switch yang sama (Monolith), sehingga lalu lintas antar keduanya tidak melewati Shigeru. Karena itu blok harus dipasang juga di Zeruel. Rule dipasang dengan `-I ... 1` agar berada paling atas, sebelum rule ACCEPT yang bisa meloloskannya.
+
+---
+
+## Soal 20: Backup dan Restore
+
+**Tujuan:** Menyimpan konfigurasi (iptables dan route) router/host, lalu membuktikan konfigurasi bisa dipulihkan dari backup, dan proses pemulihan aman diulang (idempotent, dijalankan 2x dengan hasil sama).
+
+**Konsep:**
+
+- `iptables-save > /root/fire_<node>.rules` menyimpan semua rule.
+- `/root/fire_<node>.sh` adalah script pemulihan route (iptables-restore tidak mengembalikan route).
+- Konfigurasi sengaja dihancurkan: policy dikembalikan ke ACCEPT, `iptables -F; -X`, `iptables -t nat -F; -X`, dan route dihapus.
+- Pemulihan dijalankan dua kali:
+
+```bash
+for i in 1 2; do
+  iptables-restore < /root/fire_<node>.rules
+  bash /root/fire_<node>.sh
+  echo "== pemulihan ke-$i =="
+  echo -n "filter: "; iptables -S | wc -l
+  echo -n "nat: ";    iptables -t nat -S | wc -l
+  echo -n "route: ";  ip route | wc -l
+done
+```
+
+> Isi `fire_<node>.sh` berupa perintah `ip route add ...` sesuai route node tersebut. Sesuaikan dengan script yang dibuat.
+
+### Fuyutsuki
+
+- Dihancurkan: route default, `10.88.3.192/27`, `10.88.4.72/29` dihapus, semua rule iptables dan NAT di-flush.
+- Pemulihan ke-1 dan ke-2: `filter: 3`, `nat: 5`, `route: 7` (identik).
+
+<img width="320" height="187" alt="image" src="https://github.com/user-attachments/assets/90e62916-9cd6-48a7-a34e-3f88aa24f8f7" />
+
+- Bukti berfungsi: ping ke Lilith (10.88.4.74), Pen-Pen (10.88.3.194), dan 8.8.8.8 berhasil. DNAT soal 17 aktif lagi, Casper kirim "halo setelah restore" ke 10.88.4.82:9000 dan pesan muncul di Pen-Pen (counter DNAT 1 pkt, conntrack mencatat arah ke 10.88.3.194).
+
+<img width="400" height="249" alt="image" src="https://github.com/user-attachments/assets/6cfe18e3-615e-453b-b9db-91d8c4b68bb7" />
+
+<img width="418" height="382" alt="image" src="https://github.com/user-attachments/assets/87f71391-4f4f-4563-82b8-5f9c9528025e" />
+
+
+
+### Magi-Casper
+
+- Dihancurkan: semua rule dan default route.
+- Pemulihan ke-1 dan ke-2: `filter: 7`, `nat: 4`, `route: 2` (identik).
+
+<img width="331" height="205" alt="image" src="https://github.com/user-attachments/assets/3712c126-0a75-4097-9135-b5c9d5d5f91d" />
+
+- Bukti berfungsi: `ping 8.8.8.8` berhasil, `apt-get update` berhasil. Dari Balthasar dan Lilith ping ke Casper tetap gagal, dan Unit-00 tetap bisa `nc` ke 10.88.4.58:5000 (exit 0). Jadi rule soal 11-12 ikut pulih.
+
+<img width="419" height="223" alt="image" src="https://github.com/user-attachments/assets/cacb1031-62f4-499d-be26-551c9214e505" />
+
+<img width="406" height="269" alt="image" src="https://github.com/user-attachments/assets/7c724683-8a6b-4b15-b586-c0cb99c63fec" />
+
+
+
+### Shigeru
+
+- Dihancurkan: semua rule, default route, dan route `10.88.4.88/29`.
+- Pemulihan ke-1 dan ke-2: `filter: 10`, `nat: 4`, `route: 5` (identik).
+
+<img width="416" height="245" alt="image" src="https://github.com/user-attachments/assets/88fe3494-ca7b-4476-8af5-ace47872df00" />
+
+  
+- Bukti berfungsi: ping ke Radar-Array (10.88.4.90) dan 8.8.8.8 berhasil. Dari Casper ping ke Zeruel berhasil, dari Lilith gagal (rule soal 18 pulih). Armisael tetap tidak bisa ping 8.8.8.8 dan counter DROP naik lagi (isolasi soal 19 pulih).
+
+<img width="422" height="329" alt="image" src="https://github.com/user-attachments/assets/3a2b3311-6144-446e-9e4f-f3ce750b505d" />
+
+<img width="419" height="219" alt="image" src="https://github.com/user-attachments/assets/4d2b0b70-e44f-4e93-a674-b06557740ab1" />
+
+
+**Penjelasan:** hitungan baris `filter`, `nat`, dan `route` yang sama pada pemulihan ke-1 dan ke-2 membuktikan tidak ada rule ganda. Ini berkat `iptables-restore` yang menimpa seluruh tabel dan script route yang idempotent.
+
+---
