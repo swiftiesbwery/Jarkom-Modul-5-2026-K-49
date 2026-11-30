@@ -5,7 +5,7 @@
 | Nama | NRP | Dikerjakan |
 | ---- | --- | ---------- |
 | Khalifa Suryadinarta | 5027251104 | Soal 1 sampai 10 |
-|  |  |  |
+| Aura Syahzanani Al Mustofa | 5027251123 | Soal 11 sampai 20  |
 
 > Laporan sementara, baru sampai soal 10. Soal 11 dan seterusnya belum dikerjakan.
 
